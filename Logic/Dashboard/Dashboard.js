@@ -1,5 +1,5 @@
 // controllers/DashboardMonitoring.mjs
-// Endpoint dashboard monitoring penjualan & pembelian.
+// Endpoint dashboard monitoring pendapatan & pembelian.
 //
 // Route (contoh):
 //   router.get("/dashboard/monitoring", CekRequestAkses, GET_DASHBOARD_MONITORING);
@@ -8,14 +8,16 @@
 //   ?periode=hari_ini | 7_hari | 30_hari   (default: hari_ini)
 //
 // Aturan angka (disamakan dengan laporan & omzet sales):
-//   - Penjualan = DPP faktur (tanpa PPN) dikurangi DPP retur penjualan.
-//   - Faktur dihitung di tanggal_pengiriman, retur dihitung di tanggal_retur.
-//   - Pembelian = DPP pembelian (tanpa PPN).
+//   - Pendapatan = DPP faktur penjualan (tanpa PPN) dikurangi DPP retur penjualan.
+//   - Pembelian  = DPP pembelian (tanpa PPN) dikurangi DPP retur pembelian.
+//   - Faktur penjualan dihitung di tanggal_pengiriman, pembelian di tanggal_belanja,
+//     retur (penjualan & pembelian) di tanggal_retur.
 //
 // Index yang disarankan supaya query tetap cepat saat data membesar:
-//   ALTER TABLE penjualan_header ADD INDEX idx_penjualan_tanggal_pengiriman (tanggal_pengiriman);
-//   ALTER TABLE pembelian_header ADD INDEX idx_pembelian_tanggal_belanja (tanggal_belanja);
-//   ALTER TABLE retur_header     ADD INDEX idx_retur_tanggal_retur (tanggal_retur);
+//   ALTER TABLE penjualan_header        ADD INDEX idx_penjualan_tanggal_pengiriman (tanggal_pengiriman);
+//   ALTER TABLE pembelian_header        ADD INDEX idx_pembelian_tanggal_belanja (tanggal_belanja);
+//   ALTER TABLE retur_header            ADD INDEX idx_retur_tanggal_retur (tanggal_retur);
+//   ALTER TABLE retur_pembelian_header  ADD INDEX idx_retur_beli_tanggal_retur (tanggal_retur);
 
 import { db } from "../../db.js"; // <- sesuaikan: harus mysql2/promise pool
 
@@ -31,18 +33,20 @@ const PERIODE = {
 // (data lama sebelum kolom PPN ada), fallback ke total_harga.
 const NOMINAL = "IF(COALESCE(dpp_total, 0) > 0, dpp_total, COALESCE(total_harga, 0))";
 
+// Nominal retur = dpp_total retur (tanpa PPN). Fallback ke total_nominal_retur untuk data lama.
+const NOMINAL_RETUR =
+  "IF(COALESCE(dpp_total, 0) > 0, dpp_total, COALESCE(total_nominal_retur, 0))";
+
 // Konfigurasi statis (BUKAN input user) sehingga aman dipakai di template SQL.
 const SUMBER = {
   penjualan: {
     tabel: "penjualan_header",
-    // tanggal: "tgl_faktur",
     tanggal: "tanggal_pengiriman",
     nominal: NOMINAL,
     dibayar: "COALESCE(pembayaran, 0)",
     sisa: "COALESCE(sisa_piutang, 0)",
     pihak: "kode_pelanggan",
     status: "status",
-    // urut: "tgl_faktur DESC, no_faktur DESC",
     urut: "tanggal_pengiriman DESC, no_faktur DESC",
   },
   pembelian: {
@@ -55,11 +59,19 @@ const SUMBER = {
     status: "status_bayar",
     urut: "tanggal_belanja DESC, id DESC",
   },
-  // Retur penjualan: DPP retur murni (tanpa PPN). Fallback ke total_nominal_retur untuk data lama.
+  // Retur penjualan
   retur: {
     tabel: "retur_header",
     tanggal: "tanggal_retur",
-    nominal: "IF(COALESCE(dpp_total, 0) > 0, dpp_total, COALESCE(total_nominal_retur, 0))",
+    nominal: NOMINAL_RETUR,
+    dibayar: "0",
+    sisa: "0",
+  },
+  // Retur pembelian (ke supplier)
+  returBeli: {
+    tabel: "retur_pembelian_header",
+    tanggal: "tanggal_retur",
+    nominal: NOMINAL_RETUR,
     dibayar: "0",
     sisa: "0",
   },
@@ -151,8 +163,8 @@ const ambilTerbaru = async (cfg, dari, sampai, limit = 5) => {
 
 /* ------------------------------ Transformasi ------------------------------ */
 
-// Penjualan bersih = penjualan murni - retur penjualan.
-const bentukRingkasanPenjualan = (kotorNow, kotorPrev, returNow, returPrev) => {
+// Bersih = nominal murni - retur. Dipakai untuk pendapatan (penjualan) dan pembelian.
+const bentukRingkasanBersih = (kotorNow, kotorPrev, returNow, returPrev) => {
   const bersih = angka(kotorNow.total - returNow.total);
   const bersihPrev = angka(kotorPrev.total - returPrev.total);
   return {
@@ -171,37 +183,29 @@ const bentukRingkasanPenjualan = (kotorNow, kotorPrev, returNow, returPrev) => {
   };
 };
 
-const bentukRingkasanPembelian = (sekarang, sebelumnya) => ({
-  jumlah: sekarang.jumlah,
-  total: sekarang.total,
-  dibayar: sekarang.dibayar,
-  sisa: sekarang.sisa,
-  rata_rata: sekarang.jumlah > 0 ? angka(sekarang.total / sekarang.jumlah) : 0,
-  perubahan: {
-    jumlah_pct: hitungPerubahan(sekarang.jumlah, sebelumnya.jumlah),
-    total_pct: hitungPerubahan(sekarang.total, sebelumnya.total),
-  },
-});
-
 // Isi hari yang tidak ada transaksi dengan 0 supaya grafik tidak bolong.
-// Penjualan per hari sudah dikurangi retur pada tanggal retur tersebut.
-const bentukTren = (mulai, hari, barisJual, barisBeli, barisRetur) => {
-  const mapJual = new Map(barisJual.map((r) => [r.hari, r]));
-  const mapBeli = new Map(barisBeli.map((r) => [r.hari, r]));
-  const mapRetur = new Map(barisRetur.map((r) => [r.hari, r]));
+// Nilai per hari sudah dikurangi retur pada tanggal retur tersebut.
+const bentukTren = (mulai, hari, { jual, beli, returJual, returBeli }) => {
+  const peta = (baris) => new Map(baris.map((r) => [r.hari, r]));
+  const mJual = peta(jual);
+  const mBeli = peta(beli);
+  const mReturJual = peta(returJual);
+  const mReturBeli = peta(returBeli);
 
   return Array.from({ length: hari }, (_, i) => {
     const tanggal = tambahHari(mulai, i);
-    const j = mapJual.get(tanggal);
-    const b = mapBeli.get(tanggal);
-    const r = mapRetur.get(tanggal);
+    const j = mJual.get(tanggal);
+    const b = mBeli.get(tanggal);
+    const rj = mReturJual.get(tanggal);
+    const rb = mReturBeli.get(tanggal);
     return {
       tanggal,
-      penjualan: angka(angka(j?.total) - angka(r?.total)),
+      penjualan: angka(angka(j?.total) - angka(rj?.total)),
       jumlah_penjualan: angka(j?.jumlah),
-      retur: angka(r?.total),
-      pembelian: angka(b?.total),
+      retur: angka(rj?.total),
+      pembelian: angka(angka(b?.total) - angka(rb?.total)),
       jumlah_pembelian: angka(b?.jumlah),
+      retur_pembelian: angka(rb?.total),
     };
   });
 };
@@ -227,7 +231,7 @@ export const GET_DASHBOARD_MONITORING = async (req, res) => {
     const dariSebelum = tambahHari(dari, -hari); // periode pembanding
     const sampaiSebelum = dari;
 
-    const { penjualan: jual, pembelian: beli, retur } = SUMBER;
+    const { penjualan: jual, pembelian: beli, retur, returBeli } = SUMBER;
 
     const [
       jualNow,
@@ -236,9 +240,12 @@ export const GET_DASHBOARD_MONITORING = async (req, res) => {
       beliPrev,
       returNow,
       returPrev,
+      returBeliNow,
+      returBeliPrev,
       jualHarian,
       beliHarian,
       returHarian,
+      returBeliHarian,
       jualTerbaru,
       beliTerbaru,
     ] = await Promise.all([
@@ -248,15 +255,18 @@ export const GET_DASHBOARD_MONITORING = async (req, res) => {
       ambilRingkasan(beli, dariSebelum, sampaiSebelum),
       ambilRingkasan(retur, dari, sampai),
       ambilRingkasan(retur, dariSebelum, sampaiSebelum),
+      ambilRingkasan(returBeli, dari, sampai),
+      ambilRingkasan(returBeli, dariSebelum, sampaiSebelum),
       ambilHarian(jual, dari, sampai),
       ambilHarian(beli, dari, sampai),
       ambilHarian(retur, dari, sampai),
+      ambilHarian(returBeli, dari, sampai),
       ambilTerbaru(jual, dari, sampai),
       ambilTerbaru(beli, dari, sampai),
     ]);
 
-    const penjualan = bentukRingkasanPenjualan(jualNow, jualPrev, returNow, returPrev);
-    const pembelian = bentukRingkasanPembelian(beliNow, beliPrev);
+    const penjualan = bentukRingkasanBersih(jualNow, jualPrev, returNow, returPrev);
+    const pembelian = bentukRingkasanBersih(beliNow, beliPrev, returBeliNow, returBeliPrev);
 
     res.set("Cache-Control", "no-store");
     return res.status(200).json({
@@ -273,7 +283,12 @@ export const GET_DASHBOARD_MONITORING = async (req, res) => {
         penjualan,
         pembelian,
         selisih: angka(penjualan.total - pembelian.total),
-        tren: bentukTren(dari, hari, jualHarian, beliHarian, returHarian),
+        tren: bentukTren(dari, hari, {
+          jual: jualHarian,
+          beli: beliHarian,
+          returJual: returHarian,
+          returBeli: returBeliHarian,
+        }),
         terbaru: {
           penjualan: jualTerbaru,
           pembelian: beliTerbaru,
