@@ -328,7 +328,7 @@ export async function HAPUSITEMFAKTUR(req, res) {
                 throw tolak(409,
                     `Satuan "${item.satuan}" pada item ini tidak lagi terdaftar, stok tidak bisa dikembalikan otomatis. Hubungi admin.`);
             }
-            
+
             const jumlahLama = (Number(item.jumlah_keluar) || 0) + (Number(item.qty_bonus) || 0);
             const pcsKembali = jumlahLama * satuan.rasio;
             if (!Number.isSafeInteger(pcsKembali) || pcsKembali <= 0) {
@@ -458,7 +458,7 @@ export async function EDITITEMFAKTUR(req, res) {
                   FOR UPDATE`,
                 [idDetail, noFaktur]
             );
-            
+
             if (oldRows.length === 0) throw tolak(404, 'Item detail faktur tidak ditemukan!');
             const oldItem = oldRows[0];
 
@@ -955,8 +955,8 @@ export async function HAPUSFAKTUR(req, res) {
             //     throw tolak(409, 'Faktur punya riwayat pembayaran piutang, tidak bisa dihapus.');
             // }
 
-            
-           
+
+
             // DITAMBAH: wadah alasan penolakan
             const alasan = [];
 
@@ -1075,6 +1075,14 @@ export async function HAPUSFAKTUR(req, res) {
         if (err && Array.isArray(err.alasan)) {
             return res.status(409).json({ message: 'Faktur tidak bisa dihapus.', alasan: err.alasan });
         }
+        // Faktur masih dirujuk tabel lain (mis. retur silang) -> foreign key DB menolak DELETE.
+        if (err?.code === 'ER_ROW_IS_REFERENCED_2' || err?.code === 'ER_ROW_IS_REFERENCED') {
+            return res.status(409).json({
+                message: 'Faktur tidak bisa dihapus.',
+                alasan: ['Ada retur dari faktur lain yang memotong piutang faktur ini'],
+                saran: 'Batalkan dulu retur tersebut di menu Riwayat Retur, lalu hapus fakturnya lagi.'
+            });
+        }
         return kirimError(res, err, 'HAPUSFAKTUR');
     }
 }
@@ -1083,29 +1091,29 @@ export async function HAPUSFAKTUR(req, res) {
 
 
 export async function ubahTglPengiriman(req, res) {
-  try {
-    const { no_faktur, tanggal_pengiriman } = req.body;
+    try {
+        const { no_faktur, tanggal_pengiriman } = req.body;
 
-    if (!no_faktur || typeof no_faktur !== 'string') {
-      return res.status(400).json({ message: 'no_faktur wajib diisi' });
+        if (!no_faktur || typeof no_faktur !== 'string') {
+            return res.status(400).json({ message: 'no_faktur wajib diisi' });
+        }
+        if (typeof tanggal_pengiriman !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(tanggal_pengiriman)
+            || Number.isNaN(new Date(tanggal_pengiriman).getTime())) {
+            return res.status(400).json({ message: 'Format tanggal harus YYYY-MM-DD' });
+        }
+
+        const [result] = await db.query(
+            'UPDATE penjualan_header SET tanggal_pengiriman = ? WHERE no_faktur = ?',
+            [tanggal_pengiriman, no_faktur]
+        );
+
+        if (result.affectedRows === 0) {
+            return res.status(404).json({ message: 'Faktur tidak ditemukan' });
+        }
+
+        return res.json({ message: 'Tanggal pengiriman berhasil diubah' });
+    } catch (err) {
+        console.error('ubahTglPengiriman error:', err);
+        return res.status(500).json({ message: 'Terjadi kesalahan server' });
     }
-    if (typeof tanggal_pengiriman !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(tanggal_pengiriman)
-        || Number.isNaN(new Date(tanggal_pengiriman).getTime())) {
-      return res.status(400).json({ message: 'Format tanggal harus YYYY-MM-DD' });
-    }
-
-    const [result] = await db.query(
-      'UPDATE penjualan_header SET tanggal_pengiriman = ? WHERE no_faktur = ?',
-      [tanggal_pengiriman, no_faktur]
-    );
-
-    if (result.affectedRows === 0) {
-      return res.status(404).json({ message: 'Faktur tidak ditemukan' });
-    }
-
-    return res.json({ message: 'Tanggal pengiriman berhasil diubah' });
-  } catch (err) {
-    console.error('ubahTglPengiriman error:', err);
-    return res.status(500).json({ message: 'Terjadi kesalahan server' });
-  }
 }

@@ -290,6 +290,14 @@ export async function ProsesPesanan(req, res) {
         });
       }
 
+      // TAMBAHAN: satu baris hanya boleh barang jual ATAU bonus, tidak keduanya
+      if (!Number.isFinite(qtyBonus) || qtyBonus < 0 || (jumlah > 0 && qtyBonus > 0)) {
+        return res.status(400).json({
+          status: "error",
+          message: `Baris '${item.kode_barang}' tidak valid: barang jual dan bonus harus dipisah di baris berbeda`
+        });
+      }
+
       const rawJumlah = String(item?.jumlah ?? '').trim();
       if (!/^\d+$/.test(rawJumlah) || !Number.isFinite(jumlah) || jumlah < 0 || (jumlah === 0 && qtyBonus <= 0)) {
         return res.status(400).json({
@@ -424,7 +432,7 @@ export async function ProsesPesanan(req, res) {
 
     // 2. Ambil data stok terkini dari DB
     const [stokBarang] = await db.query(
-      `SELECT kode_barang, nama_barang, stok_pcs, harga_dasar, ada_fitur_bonus, is_active FROM barang WHERE kode_barang IN (?)`,
+      `SELECT kode_barang, nama_barang, stok_pcs, harga_dasar, persentase_diskon_distributor, ada_fitur_bonus, is_active FROM barang WHERE kode_barang IN (?)`,
       [ListStokBarang.map(item => item.kode_barang)]
     );
 
@@ -483,11 +491,27 @@ export async function ProsesPesanan(req, res) {
       const rasio = Number(r.rasio_ke_pcs);
       if (!rasioAcuanMap.has(k) || rasio > rasioAcuanMap.get(k)) rasioAcuanMap.set(k, rasio);
     }
+
     for (const item of dataListBarang) {
       const kode = String(item.kode_barang).trim();
       const hargaDasar = Number(barangMap.get(kode)?.harga_dasar) || 0;
+
+      // TAMBAHAN: HPP tidak boleh kosong
+      if (hargaDasar <= 0) {
+        return res.status(400).json({
+          status: "error",
+          message: `Harga dasar barang '${kode}' belum diisi, tidak bisa diproses!`
+        });
+      }
+
+
+      // harga_dasar = harga sebelum diskon distributor -> HPP harus modal bersih
+      const diskonDist = Math.min(100, Math.max(0, Number(barangMap.get(kode)?.persentase_diskon_distributor) || 0));
+      // const modalBersihBesar = hargaDasar * (1 - diskonDist / 100);
+      const modalBersihBesar = hargaDasar - Math.round((hargaDasar * diskonDist) / 100);
+
       const rasioAcuan = rasioAcuanMap.get(kode) || 1;
-      item.hpp_per_unit = (hargaDasar / rasioAcuan) * Number(item.rasio_ke_pcs);
+      item.hpp_per_unit = Math.round((modalBersihBesar / rasioAcuan) * Number(item.rasio_ke_pcs) * 10000) / 10000;
     }
 
     //// END VALIDASI STOK ////

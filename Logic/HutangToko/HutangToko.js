@@ -774,7 +774,7 @@ export async function RIWAYAT_PEMBAYARAN_HUTANG(req, res) {
         // 3. AMBIL RINCIAN DETAIL (DIPISAH BERDASARKAN TIPE TRANSAKSI)
         // ----------------------------------------------------------------------
         const detailMap = new Map();
-        
+
 
         const bayarHeaderIds = headers.filter(h => h.tipe_transaksi === 'BAYAR').map(h => h.source_id);
         const returHeaderIds = headers.filter(h => h.tipe_transaksi === 'RETUR').map(h => h.source_id);
@@ -806,26 +806,110 @@ export async function RIWAYAT_PEMBAYARAN_HUTANG(req, res) {
         }
 
         // Fetch Detail Retur Potong Hutang
+        // if (returHeaderIds.length > 0) {
+        //     const [detailsRetur] = await db.query(
+        //         `SELECT rpd.retur_id, rpd.id_detail_pembelian, rph.no_faktur, rpd.subtotal_retur AS jumlah, p.id AS id_pembelian
+        //          FROM retur_pembelian_detail rpd
+        //          JOIN retur_pembelian_header rph ON rpd.retur_id = rph.id
+        //          JOIN pembelian_header p ON LOWER(TRIM(rph.no_faktur)) = LOWER(TRIM(p.no_faktur))
+        //          WHERE rpd.retur_id IN (?)
+        //          ${hanyaHutang ? 'AND p.sisa_hutang > 0' : ''}
+        //          ORDER BY rpd.id`,
+        //         [returHeaderIds]
+        //     );
+        //     for (const d of detailsRetur) {
+        //         const key = `RETUR_${d.retur_id}`;
+        //         if (!detailMap.has(key)) detailMap.set(key, []);
+        //         detailMap.get(key).push({
+        //             id_pembelian: d.id_pembelian,
+        //             no_faktur: d.no_faktur,
+        //             jumlah: num(d.jumlah),
+        //             sisa_sebelum: null,
+        //             sisa_sesudah: null
+        //         });
+        //     }
+        // }
+
+
+        // Fetch Detail Retur Potong Hutang
         if (returHeaderIds.length > 0) {
+            // --- Hitung sisa sebelum/sesudah tiap retur dengan memutar ulang kejadian faktur ---
+            const [returInfo] = await db.query(
+                `SELECT r.id AS retur_id, p.id AS id_pembelian,
+                IFNULL(p.grand_total, p.total_harga) AS grand_total, p.dibayar
+           FROM retur_pembelian_header r
+           JOIN pembelian_header p ON LOWER(TRIM(r.no_faktur)) = LOWER(TRIM(p.no_faktur))
+          WHERE r.id IN (?)`,
+                [returHeaderIds]
+            );
+            const fakturIds = [...new Set(returInfo.map((x) => x.id_pembelian))];
+            const snapMap = new Map(); // retur_id -> { sebelum, sesudah }
+
+            if (fakturIds.length > 0) {
+                const [evBayar] = await db.query(
+                    `SELECT d.id_pembelian, h.tanggal_bayar AS waktu, d.jumlah, 0 AS tipe, d.id AS urut, NULL AS retur_id
+               FROM pembayaran_hutang_detail d
+               JOIN pembayaran_hutang_header h ON h.id = d.id_pembayaran
+              WHERE d.id_pembelian IN (?)`,
+                    [fakturIds]
+                );
+                const [evRetur] = await db.query(
+                    `SELECT p.id AS id_pembelian, r.tanggal_retur AS waktu, r.jumlah_potong_hutang AS jumlah,
+                    1 AS tipe, r.id AS urut, r.id AS retur_id
+               FROM retur_pembelian_header r
+               JOIN pembelian_header p ON LOWER(TRIM(r.no_faktur)) = LOWER(TRIM(p.no_faktur))
+              WHERE r.metode_penyelesaian = 'POTONG_HUTANG' AND r.jumlah_potong_hutang > 0
+                AND p.id IN (?)`,
+                    [fakturIds]
+                );
+
+                const fakturInfo = new Map(returInfo.map((x) => [Number(x.id_pembelian), x]));
+                const perFaktur = new Map();
+                for (const e of [...evBayar, ...evRetur]) {
+                    const k = Number(e.id_pembelian);
+                    if (!perFaktur.has(k)) perFaktur.set(k, []);
+                    perFaktur.get(k).push(e);
+                }
+
+                for (const [idFaktur, events] of perFaktur) {
+                    const info = fakturInfo.get(idFaktur);
+                    if (!info) continue;
+                    const totalCicilan = events.filter((e) => e.tipe === 0).reduce((a, e) => a + num(e.jumlah), 0);
+                    const dibayarAwal = Math.max(0, num(info.dibayar) - totalCicilan);
+                    let sisa = Math.max(0, num(info.grand_total) - dibayarAwal);
+
+                    events.sort((a, b) =>
+                        (new Date(a.waktu) - new Date(b.waktu)) || (a.tipe - b.tipe) || (Number(a.urut) - Number(b.urut))
+                    );
+                    for (const e of events) {
+                        const sebelum = sisa;
+                        sisa = sebelum - num(e.jumlah);
+                        if (e.tipe === 1) snapMap.set(Number(e.retur_id), { sebelum, sesudah: sisa });
+                    }
+                }
+            }
+
+            // --- Detail item retur (query lama, tidak diubah) ---
             const [detailsRetur] = await db.query(
                 `SELECT rpd.retur_id, rpd.id_detail_pembelian, rph.no_faktur, rpd.subtotal_retur AS jumlah, p.id AS id_pembelian
-                 FROM retur_pembelian_detail rpd
-                 JOIN retur_pembelian_header rph ON rpd.retur_id = rph.id
-                 JOIN pembelian_header p ON LOWER(TRIM(rph.no_faktur)) = LOWER(TRIM(p.no_faktur))
-                 WHERE rpd.retur_id IN (?)
-                 ${hanyaHutang ? 'AND p.sisa_hutang > 0' : ''}
-                 ORDER BY rpd.id`,
+         FROM retur_pembelian_detail rpd
+         JOIN retur_pembelian_header rph ON rpd.retur_id = rph.id
+         JOIN pembelian_header p ON LOWER(TRIM(rph.no_faktur)) = LOWER(TRIM(p.no_faktur))
+         WHERE rpd.retur_id IN (?)
+         ${hanyaHutang ? 'AND p.sisa_hutang > 0' : ''}
+         ORDER BY rpd.id`,
                 [returHeaderIds]
             );
             for (const d of detailsRetur) {
                 const key = `RETUR_${d.retur_id}`;
                 if (!detailMap.has(key)) detailMap.set(key, []);
+                const snap = snapMap.get(Number(d.retur_id));
                 detailMap.get(key).push({
                     id_pembelian: d.id_pembelian,
                     no_faktur: d.no_faktur,
                     jumlah: num(d.jumlah),
-                    sisa_sebelum: null,
-                    sisa_sesudah: null
+                    sisa_sebelum: snap ? snap.sebelum : null,
+                    sisa_sesudah: snap ? snap.sesudah : null
                 });
             }
         }

@@ -9,11 +9,11 @@
 //
 // Aturan angka (disamakan dengan laporan & omzet sales):
 //   - Penjualan = DPP faktur (tanpa PPN) dikurangi DPP retur penjualan.
-//   - Faktur dihitung di tgl_faktur, retur dihitung di tanggal_retur.
+//   - Faktur dihitung di tanggal_pengiriman, retur dihitung di tanggal_retur.
 //   - Pembelian = DPP pembelian (tanpa PPN).
 //
 // Index yang disarankan supaya query tetap cepat saat data membesar:
-//   ALTER TABLE penjualan_header ADD INDEX idx_penjualan_tgl_faktur (tgl_faktur);
+//   ALTER TABLE penjualan_header ADD INDEX idx_penjualan_tanggal_pengiriman (tanggal_pengiriman);
 //   ALTER TABLE pembelian_header ADD INDEX idx_pembelian_tanggal_belanja (tanggal_belanja);
 //   ALTER TABLE retur_header     ADD INDEX idx_retur_tanggal_retur (tanggal_retur);
 
@@ -35,13 +35,15 @@ const NOMINAL = "IF(COALESCE(dpp_total, 0) > 0, dpp_total, COALESCE(total_harga,
 const SUMBER = {
   penjualan: {
     tabel: "penjualan_header",
-    tanggal: "tgl_faktur",
+    // tanggal: "tgl_faktur",
+    tanggal: "tanggal_pengiriman",
     nominal: NOMINAL,
     dibayar: "COALESCE(pembayaran, 0)",
     sisa: "COALESCE(sisa_piutang, 0)",
     pihak: "kode_pelanggan",
     status: "status",
-    urut: "tgl_faktur DESC, no_faktur DESC",
+    // urut: "tgl_faktur DESC, no_faktur DESC",
+    urut: "tanggal_pengiriman DESC, no_faktur DESC",
   },
   pembelian: {
     tabel: "pembelian_header",

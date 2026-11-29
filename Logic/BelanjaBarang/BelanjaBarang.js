@@ -501,12 +501,13 @@ export async function FunBelanjaBarang(req, res) {
       const modal_riil_faktur = modal_bersih * rasioFaktur;
       const subtotal = modal_bersih * jumlah_beli;
 
-      // const harga_jual = Math.round(modal_bersih * (1 + (fee_jual / 100)));
-      // const margin = Math.round(harga_jual - modal_bersih);
+      const harga_jual = Math.round(modal_bersih * (1 + (fee_jual / 100)));
+      const margin = Math.round(harga_jual - modal_bersih);
+      
 
       // Margin dihitung dari harga beli KOTOR (sebelum diskon), lalu ditambah ke modal bersih
-      const margin = Math.round((harga_satuan * fee_jual) / 100);
-      const harga_jual = modal_bersih + margin;
+      // const margin = Math.round((harga_satuan * fee_jual) / 100);
+      // const harga_jual = modal_bersih + margin;
 
       // values_pembelian_detail.push([
       //   id_pembelian,
@@ -518,6 +519,7 @@ export async function FunBelanjaBarang(req, res) {
       //   namaSatuanItem,
       //   qty_bonus
       // ]);
+
 
       // Row 1: barang yang dibeli (bonus TIDAK digabung lagi di sini)
       if (jumlah_beli > 0) {

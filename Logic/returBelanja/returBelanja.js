@@ -31,7 +31,54 @@ export async function CariNoFakturPembelian(req, res) {
             return res.status(400).json({ status: false, message: "Nomor faktur pembelian wajib diisi!" });
         }
 
-        const noFakturClean = inputRaw.trim();
+        // const noFakturClean = inputRaw.trim();
+
+        let noFakturClean = inputRaw.trim();
+
+// Cari fleksibel: exact dulu, kalau tidak ada cari berdasarkan akhiran nomor faktur
+const [exact] = await db.query(
+    `SELECT no_faktur FROM pembelian_header
+      WHERE LOWER(TRIM(no_faktur)) = LOWER(?) LIMIT 1`,
+    [noFakturClean]
+);
+
+if (exact.length > 0) {
+    noFakturClean = String(exact[0].no_faktur).trim();
+} else {
+    if (noFakturClean.length < 3) {
+        return res.status(400).json({ status: false, message: "Ketik minimal 3 karakter terakhir nomor faktur!" });
+    }
+    const akhiran = noFakturClean.replace(/[\\%_]/g, '\\$&'); // escape wildcard LIKE
+    const [cocok] = await db.query(
+        `SELECT p.no_faktur, p.tanggal_belanja, p.total_harga,
+                IFNULL(p.sisa_hutang, p.total_harga) AS sisa_hutang,
+                IFNULL(p.nama_supplier, s.nama_supplier) AS nama_supplier
+           FROM pembelian_header p
+           LEFT JOIN supplier s ON p.supplier_id = s.id_supplier
+          WHERE LOWER(TRIM(p.no_faktur)) LIKE LOWER(?)
+          ORDER BY p.tanggal_belanja DESC, p.id DESC
+          LIMIT 10`,
+        [`%${akhiran}`]
+    );
+
+    if (cocok.length === 0) {
+        return res.status(404).json({ status: false, message: `Nomor Faktur Pembelian berakhiran '${noFakturClean}' tidak ditemukan!` });
+    }
+    if (cocok.length > 1) {
+        return res.status(409).json({
+            status: false,
+            message: "Ada beberapa faktur yang cocok, silakan pilih.",
+            kandidat: cocok.map(c => ({
+                no_faktur: String(c.no_faktur).trim(),
+                tanggal: c.tanggal_belanja,
+                nama_supplier: c.nama_supplier || '-',
+                sisa_hutang: Number(c.sisa_hutang) || 0
+            }))
+        });
+    }
+    noFakturClean = String(cocok[0].no_faktur).trim();
+}
+
 
         // 1. Query Utama Faktur & Detail
         const [rows] = await db.query(
@@ -773,6 +820,283 @@ export async function ProsesReturBelanja(req, res) {
     try {
         const hasil = await rbJalankan((conn) => rbProses(conn, input, idAdmin));
         return res.status(200).json({ status: true, message: 'Retur Belanja berhasil diproses!', ...hasil });
+    } catch (err) {
+        return rbKirimError(res, err);
+    }
+}
+
+
+// ============================================================================
+// BATAL RETUR BELANJA/PEMBELIAN (undo retur pembelian -> seakan tidak pernah diretur)
+//
+// TEMPEL di file yang sama dengan ProsesReturBelanja (di bawah handler-nya),
+// karena memakai helper rbJalankan / rbInt / rbKirimError / ReturBelanjaError.
+// Logika rbProses / CariNoFakturPembelian TIDAK diubah sama sekali.
+//
+// Route baru (router yang sama dengan PROSES_RETUR_BELANJA):
+//   router.post('/BATAL_RETUR_BELANJA/:id', BatalReturBelanja);
+//
+// Yang dibalikkan (satu transaksi, semua atau tidak sama sekali):
+//   1. sisa_hutang faktur  += jumlah_potong_hutang, status_bayar dihitung ulang
+//   2. barang BAGUS        -> barang.stok_pcs += qty   (dibaca dari stok_log, kondisi = BAGUS)
+//   3. barang RUSAK        -> barang_afkir.qty_sisa += qty (dibaca dari barang_afkir_alokasi)
+//   4. hapus stok_log, barang_afkir_alokasi, retur_pembelian_detail, retur_pembelian_header
+//
+// Aturan: hanya retur TERAKHIR pada sebuah faktur yang boleh dibatalkan, karena
+// subtotal & PPN retur dihitung kumulatif (menghapus yang di tengah bikin selisih
+// pembulatan di retur sesudahnya).
+// ============================================================================
+
+async function rbBatalInti(conn, idRetur, idAdmin, alasan) {
+    // 1. Baca header tanpa lock dulu, supaya urutan lock sama dengan rbProses
+    //    (faktur dulu, baru retur) -> anti-deadlock.
+    const [pre] = await conn.query(
+        `SELECT id, no_faktur FROM retur_pembelian_header WHERE id = ?`,
+        [idRetur]
+    );
+    if (pre.length === 0) throw new ReturBelanjaError('Data retur tidak ditemukan (mungkin sudah dibatalkan).', 404);
+
+    const [fk] = await conn.query(
+        `SELECT id, no_faktur, sisa_hutang, total_harga FROM pembelian_header WHERE no_faktur = ? FOR UPDATE`,
+        [pre[0].no_faktur]
+    );
+    if (fk.length === 0) throw new ReturBelanjaError('Faktur pembelian untuk retur ini tidak ditemukan!', 404);
+    const faktur = fk[0];
+
+    const [hd] = await conn.query(
+        `SELECT id, no_retur, no_faktur, metode_penyelesaian, grand_total,
+                jumlah_potong_hutang, jumlah_refund_kas
+           FROM retur_pembelian_header WHERE id = ? FOR UPDATE`,
+        [idRetur]
+    );
+    if (hd.length === 0) throw new ReturBelanjaError('Data retur tidak ditemukan (mungkin sudah dibatalkan).', 404);
+    const retur = hd[0];
+    const noRetur = retur.no_retur;
+
+    // 2. Guard
+    const potongHutang = Number(retur.jumlah_potong_hutang) || 0;
+    const refundKas = Number(retur.jumlah_refund_kas) || 0;
+    if (refundKas > 0 || retur.metode_penyelesaian !== 'POTONG_HUTANG') {
+        throw new ReturBelanjaError(`Retur ${noRetur} bukan metode potong hutang (ada refund kas). Pembatalan belum didukung, hubungi admin.`);
+    }
+
+    const [lebihBaru] = await conn.query(
+        `SELECT no_retur FROM retur_pembelian_header
+          WHERE no_faktur = ? AND id > ? ORDER BY id DESC LIMIT 1`,
+        [retur.no_faktur, retur.id]
+    );
+    if (lebihBaru.length > 0) {
+        throw new ReturBelanjaError(
+            `Retur ${noRetur} tidak bisa dibatalkan karena ada retur yang lebih baru pada faktur ${retur.no_faktur} ` +
+            `(${lebihBaru[0].no_retur}). Batalkan retur terbaru dulu.`,
+            409
+        );
+    }
+
+    const [detail] = await conn.query(
+        `SELECT id FROM retur_pembelian_detail WHERE retur_id = ? ORDER BY id FOR UPDATE`,
+        [retur.id]
+    );
+
+    // 3. Stok barang BAGUS (dari stok_log)
+    const [logAll] = await conn.query(
+        `SELECT COUNT(*) AS n FROM stok_log WHERE referensi_tipe = 'RETUR_BELANJA' AND referensi_no = ?`,
+        [noRetur]
+    );
+    if ((Number(logAll[0].n) || 0) !== detail.length) {
+        throw new ReturBelanjaError(`Jejak stok_log retur ${noRetur} tidak lengkap (log ${logAll[0].n}, detail ${detail.length}). Pembatalan dihentikan, hubungi admin.`);
+    }
+
+    const [bagus] = await conn.query(
+        `SELECT kode_barang, SUM(jumlah) AS pcs
+           FROM stok_log
+          WHERE referensi_tipe = 'RETUR_BELANJA' AND referensi_no = ? AND kondisi = 'BAGUS'
+          GROUP BY kode_barang
+          ORDER BY kode_barang`,
+        [noRetur]
+    );
+    if (bagus.length > 0) {
+        const kodeBagus = bagus.map((b) => b.kode_barang);
+        const [stokRows] = await conn.query(
+            `SELECT kode_barang FROM barang WHERE kode_barang IN (?) ORDER BY kode_barang FOR UPDATE`,
+            [kodeBagus]
+        );
+        const ada = new Set(stokRows.map((r) => r.kode_barang));
+        for (const b of bagus) {
+            if (!ada.has(b.kode_barang)) throw new ReturBelanjaError(`Barang [${b.kode_barang}] tidak ditemukan di master barang!`);
+        }
+        for (const b of bagus) {
+            await conn.query(
+                `UPDATE barang SET stok_pcs = stok_pcs + ? WHERE kode_barang = ?`,
+                [Number(b.pcs) || 0, b.kode_barang]
+            );
+        }
+    }
+
+        // 3b. Catat baris pembalik di stok_log (log asli retur TIDAK dihapus)
+    const [logAsli] = await conn.query(
+        `SELECT * FROM stok_log
+          WHERE referensi_tipe = 'RETUR_BELANJA' AND referensi_no = ?
+          ORDER BY id_stok`,
+        [noRetur]
+    );
+    const deltaRow = (r) => (r.kondisi === 'BAGUS' ? (Number(r.jumlah) || 0) : 0);
+
+    // stok barang SEKARANG (sudah ditambah di langkah 3), dipakai untuk hitung saldo berjalan
+    const kodeLog = [...new Set(logAsli.map((r) => r.kode_barang))].sort();
+    const [stokSkrg] = await conn.query(
+        `SELECT kode_barang, stok_pcs FROM barang WHERE kode_barang IN (?) ORDER BY kode_barang FOR UPDATE`,
+        [kodeLog]
+    );
+    const saldoLog = new Map(stokSkrg.map((s) => [s.kode_barang, Number(s.stok_pcs) || 0]));
+    const totalDelta = new Map();
+    for (const r of logAsli) totalDelta.set(r.kode_barang, (totalDelta.get(r.kode_barang) || 0) + deltaRow(r));
+    for (const [kode, tot] of totalDelta) saldoLog.set(kode, (saldoLog.get(kode) ?? 0) - tot); // balik ke saldo sebelum batal
+
+    const waktuBatal = rbWaktuWIB().sql;
+    for (const r of logAsli) {
+        const delta = deltaRow(r);
+        const awal = saldoLog.get(r.kode_barang) ?? 0;
+        const akhir = awal + delta;
+        saldoLog.set(r.kode_barang, akhir);
+        await conn.query(
+            `INSERT INTO stok_log (
+                tanggal, kode_barang, stok_awal, pembelian, penjualan, stok_akhir,
+                jenis_transaksi, kondisi, jumlah, qty_perubahan, satuan_input, qty_input,
+                referensi_tipe, referensi_no, referensi_id, hpp_per_pcs, keterangan, dibuat_oleh, created_at
+            ) VALUES (?, ?, ?, 0, 0, ?, 'BATAL_RETUR_BELANJA', ?, ?, ?, ?, ?,
+                      'BATAL_RETUR_BELANJA', ?, ?, NULL, ?, ?, ?)`,
+            [
+                waktuBatal, r.kode_barang, awal, akhir, r.kondisi, r.jumlah, delta,
+                r.satuan_input, r.qty_input, noRetur, r.referensi_id,
+                `Batal retur beli ${noRetur}: ${alasan}`.slice(0, 255), idAdmin, waktuBatal
+            ]
+        );
+    }
+
+    // 4. Afkir (barang RUSAK) dari barang_afkir_alokasi
+    const [alokasi] = await conn.query(
+        `SELECT id_alokasi, id_afkir, qty_pcs
+           FROM barang_afkir_alokasi WHERE no_retur_beli = ? ORDER BY id_afkir, id_alokasi FOR UPDATE`,
+        [noRetur]
+    );
+    if (alokasi.length > 0) {
+        const perAfkir = new Map();
+        for (const a of alokasi) perAfkir.set(a.id_afkir, (perAfkir.get(a.id_afkir) || 0) + Number(a.qty_pcs));
+        const idAfkirList = [...perAfkir.keys()].sort((x, y) => x - y);
+
+        const [afkirRows] = await conn.query(
+            `SELECT id_afkir, qty_pcs, qty_sisa, status_klaim
+               FROM barang_afkir WHERE id_afkir IN (?) ORDER BY id_afkir FOR UPDATE`,
+            [idAfkirList]
+        );
+        const afkirMap = new Map(afkirRows.map((r) => [r.id_afkir, r]));
+
+        // masih ada retur LAIN yang mengambil afkir yang sama?
+        const [lain] = await conn.query(
+            `SELECT id_afkir, COUNT(*) AS n FROM barang_afkir_alokasi
+              WHERE id_afkir IN (?) AND no_retur_beli <> ? GROUP BY id_afkir`,
+            [idAfkirList, noRetur]
+        );
+        const lainMap = new Map(lain.map((r) => [r.id_afkir, Number(r.n)]));
+
+        for (const [idAfkir, qty] of perAfkir) {
+            const af = afkirMap.get(idAfkir);
+            if (!af) throw new ReturBelanjaError(`Data afkir #${idAfkir} tidak ditemukan. Pembatalan dihentikan, hubungi admin.`);
+
+            const sisaSebelum = Number(af.qty_sisa);
+            const sisaBaru = sisaSebelum + qty;
+            if (sisaBaru > Number(af.qty_pcs)) {
+                throw new ReturBelanjaError(`Data afkir #${idAfkir} tidak konsisten (sisa melebihi qty awal). Pembatalan dihentikan, hubungi admin.`);
+            }
+
+            const sisaRetur = lainMap.get(idAfkir) || 0;
+            let statusBaru = af.status_klaim;
+            let setSupplierNull = false;
+
+            // Afkir ini habis karena retur ini -> status & supplier hasil retur dibalikkan
+            if (sisaSebelum === 0 && sisaRetur === 0) {
+                if (af.status_klaim !== 'PROSES_SUPPLIER') {
+                    throw new ReturBelanjaError(`Afkir #${idAfkir} sudah berstatus ${af.status_klaim} (diproses lebih lanjut). Pembatalan retur ditolak.`, 409);
+                }
+                statusBaru = 'TIDAK_BISA_DIKLAIM';
+                setSupplierNull = true;
+            }
+
+            const [u] = await conn.query(
+                `UPDATE barang_afkir
+                    SET qty_sisa = ?, status_klaim = ?${setSupplierNull ? ', id_supplier = NULL' : ''}
+                  WHERE id_afkir = ? AND qty_sisa = ?`,
+                [sisaBaru, statusBaru, idAfkir, sisaSebelum]
+            );
+            if (u.affectedRows !== 1) throw new ReturBelanjaError('Data afkir berubah saat diproses, silakan coba lagi.', 409);
+        }
+    }
+
+    // 5. Kembalikan hutang
+    const sisaHutangLama = faktur.sisa_hutang == null ? Number(faktur.total_harga) || 0 : Number(faktur.sisa_hutang) || 0;
+    const sisaHutangBaru = sisaHutangLama + potongHutang;
+    await conn.query(
+        `UPDATE pembelian_header SET sisa_hutang = ?, status_bayar = ? WHERE id = ?`,
+        [sisaHutangBaru, sisaHutangBaru > 0 ? 'HUTANG' : 'LUNAS', faktur.id]
+    );
+
+    // 5b. Simpan jejak ke retur_pembelian_hapus_log (tabel TERPISAH dari retur_hapus_log milik
+    //     retur penjualan), di transaksi yang sama: kalau pembatalan gagal, log ikut batal.
+    const [snapHeader] = await conn.query(
+        `SELECT *, DATE_FORMAT(tanggal_retur, '%Y-%m-%d %H:%i:%s') AS tanggal_retur_str
+           FROM retur_pembelian_header WHERE id = ?`,
+        [retur.id]
+    );
+    const [snapDetail] = await conn.query(`SELECT * FROM retur_pembelian_detail WHERE retur_id = ? ORDER BY id`, [retur.id]);
+    const [snapAlokasi] = await conn.query(`SELECT * FROM barang_afkir_alokasi WHERE no_retur_beli = ? ORDER BY id_alokasi`, [noRetur]);
+    const [snapStokLog] = await conn.query(
+        `SELECT * FROM stok_log WHERE referensi_tipe = 'RETUR_BELANJA' AND referensi_no = ? ORDER BY id_stok`,
+        [noRetur]
+    );
+    const snapshot = {
+        jenis: 'RETUR_PEMBELIAN',
+        header: snapHeader[0] || null,
+        detail: snapDetail,
+        afkir: snapAlokasi,
+        stok_log: snapStokLog,
+        hutang_dikembalikan: potongHutang,
+        sisa_hutang_sebelum: sisaHutangLama,
+        sisa_hutang_sesudah: sisaHutangBaru
+    };
+    await conn.query(
+        `INSERT INTO retur_pembelian_hapus_log
+           (id_retur_lama, no_retur, no_faktur, alasan, dihapus_oleh, dihapus_pada, snapshot)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [retur.id, noRetur, retur.no_faktur, alasan, idAdmin, rbWaktuWIB().sql, JSON.stringify(snapshot)]
+    );
+
+    // 6. Hapus jejak retur (anak dulu, header terakhir)
+    // await conn.query(`DELETE FROM stok_log WHERE referensi_tipe = 'RETUR_BELANJA' AND referensi_no = ?`, [noRetur]);
+    await conn.query(`DELETE FROM barang_afkir_alokasi WHERE no_retur_beli = ?`, [noRetur]);
+    await conn.query(`DELETE FROM retur_pembelian_detail WHERE retur_id = ?`, [retur.id]);
+    const [del] = await conn.query(`DELETE FROM retur_pembelian_header WHERE id = ?`, [retur.id]);
+    if (del.affectedRows !== 1) throw new ReturBelanjaError('Gagal menghapus header retur, silakan coba lagi.', 409);
+
+    return {
+        no_retur: noRetur,
+        no_faktur: retur.no_faktur,
+        hutang_dikembalikan: potongHutang,
+        sisa_utang_sekarang: sisaHutangBaru
+    };
+}
+
+export async function BatalReturBelanja(req, res) {
+    const idRetur = rbInt(req.params.id);
+    if (!Number.isSafeInteger(idRetur) || idRetur <= 0) {
+        return rbKirimError(res, new ReturBelanjaError('ID retur tidak valid!'));
+    }
+    const idAdmin = req.id_admin ? String(req.id_admin).slice(0, 50) : null;
+    const alasanRaw = req.body && typeof req.body.alasan === 'string' ? req.body.alasan.trim() : '';
+    const alasan = (alasanRaw || 'cancel').slice(0, 255);
+    try {
+        const hasil = await rbJalankan((conn) => rbBatalInti(conn, idRetur, idAdmin, alasan));
+        return res.status(200).json({ status: true, message: 'Retur berhasil dibatalkan.', ...hasil });
     } catch (err) {
         return rbKirimError(res, err);
     }

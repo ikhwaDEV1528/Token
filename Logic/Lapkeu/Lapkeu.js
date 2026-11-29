@@ -31,7 +31,9 @@ const MAX_CONTOH_BARIS = 20;
 //  "MASTER"   : harga_dasar x (1 - diskon distributor) dari tabel barang (perilaku lama, default)
 //  "SNAPSHOT" : penjualan_detail.hpp_per_unit (HPP saat transaksi, laporan periode lama tidak berubah)
 // Yang kedua selalu jadi cadangan bila yang pertama tidak bisa dihitung.
-const PRIORITAS_HPP = "MASTER";
+
+// const PRIORITAS_HPP = "MASTER";
+const PRIORITAS_HPP = "SNAPSHOT";
 
 // Kolom tanggal yang menentukan periode retur: "created_at" (perilaku lama) atau "tanggal_retur".
 const KOLOM_TANGGAL_RETUR = "created_at";

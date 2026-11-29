@@ -567,7 +567,7 @@ export async function submitDCR(req, res) {
     const areaTxt = String(area || "").trim();
     if (salesTxt) catatanParts.push(`Sales: ${salesTxt}`);
     if (areaTxt) catatanParts.push(`Area: ${areaTxt}`);
-    if (disetor !== null) catatanParts.push(`Disetor: ${rp(disetor)}`);
+    // if (disetor !== null) catatanParts.push(`Disetor: ${rp(disetor)}`);
     const catatanFinal = catatanParts.join(" | ").slice(0, MAX_CATATAN_LEN);
 
     /* ---------- E. Insert header ---------- */
