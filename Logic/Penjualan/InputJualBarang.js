@@ -546,6 +546,31 @@ export async function ProsesPesanan(req, res) {
       }
     }
 
+    // ===== GUARD DISKON RUGI (hanya penjagaan, tidak mengubah perhitungan apa pun) =====
+    // Tolak hanya jika ada diskon DAN diskon itu bikin baris penjualan rugi terhadap HPP dari DB.
+    // Matikan guard dengan mengganti true jadi false.
+    const GUARD_DISKON_RUGI = true;
+    if (GUARD_DISKON_RUGI) {
+      for (const item of dataListBarang) {
+        const jumlah = Number(item.jumlah) || 0;
+        const diskon = Number(item.diskon) || 0;
+        if (jumlah <= 0 || diskon <= 0) continue; // baris bonus & tanpa diskon dilewati
+
+        const kotor = jumlah * (Number(item.harga_satuan) || 0);
+        const modal = Math.round((Number(item.hpp_per_unit) || 0) * jumlah);
+        const laba = kotor - diskon - modal;
+
+        if (laba < 0) {
+          const batasImpas = Math.max(0, kotor - modal);
+          return res.status(400).json({
+            status: "error",
+            message: `Diskon '${item.kode_barang}' (Rp ${diskon.toLocaleString('id-ID')}) membuat transaksi RUGI. Batas diskon impas: Rp ${batasImpas.toLocaleString('id-ID')}`
+          });
+        }
+      }
+    }
+    // ===== END GUARD DISKON RUGI =====
+
     // ============================================================
     // LOGIKA HITUNG DISKON BARANG, PPN & GRAND TOTAL
     // ============================================================
