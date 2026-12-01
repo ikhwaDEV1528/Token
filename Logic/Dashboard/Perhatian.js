@@ -22,7 +22,9 @@ import { db } from "../../db.js"; // <- sesuaikan: harus mysql2/promise pool
 
 const TZ = "Asia/Jakarta";
 const HARI_KE_DEPAN = 7; // jendela hutang yang akan jatuh tempo
-const BARIS_TERATAS = 3;
+const BARIS_TERATAS = 10;
+const MIN_STOK_PCS = 40;   
+const MIN_STOK_LAIN = 15;
 
 /* -------------------------------- Helper ---------------------------------- */
 
@@ -133,23 +135,42 @@ const ambilHutang = async (hariIni) => {
   };
 };
 
-// 3) Stok menipis / habis: barang aktif dengan stok_pcs <= stok_min.
+// 3) Stok menipis / habis.
+//    Batas menipis tergantung satuan dasar barang:
+//    PCS -> MIN_STOK_PCS, selain PCS (BALL/KARTON/dll) -> MIN_STOK_LAIN.
+const SQL_BARANG_MENIPIS = `
+  SELECT t.*
+    FROM (
+      SELECT b.kode_barang, b.nama_barang, b.stok_pcs,
+             COALESCE(
+               (SELECT s.nama_satuan
+                  FROM barang_satuan s
+                 WHERE s.kode_barang = b.kode_barang
+                   AND s.rasio_ke_pcs = 1
+                   AND COALESCE(s.is_active_satuan, 1) = 1
+                 ORDER BY s.level ASC, s.id ASC
+                 LIMIT 1),
+               'PCS'
+             ) AS satuan
+        FROM barang b
+       WHERE COALESCE(b.is_active, 1) = 1
+    ) t
+   WHERE t.stok_pcs <= CASE WHEN UPPER(t.satuan) = 'PCS'
+   THEN ${Number(MIN_STOK_PCS)}
+   ELSE ${Number(MIN_STOK_LAIN)} END
+`;
+
 const ambilStok = async () => {
   const [[ringkasan]] = await db.query(
     `SELECT
-        COUNT(*)                                                 AS jumlah,
-        COALESCE(SUM(CASE WHEN stok_pcs <= 0 THEN 1 ELSE 0 END), 0) AS jumlah_habis
-       FROM barang
-      WHERE COALESCE(is_active, 1) = 1
-        AND stok_pcs <= stok_min`
+        COUNT(*)                                                      AS jumlah,
+        COALESCE(SUM(CASE WHEN x.stok_pcs <= 0 THEN 1 ELSE 0 END), 0) AS jumlah_habis
+       FROM (${SQL_BARANG_MENIPIS}) x`
   );
 
   const [teratas] = await db.query(
-    `SELECT kode_barang, nama_barang, stok_pcs, stok_min
-       FROM barang
-      WHERE COALESCE(is_active, 1) = 1
-        AND stok_pcs <= stok_min
-      ORDER BY stok_pcs ASC, nama_barang ASC
+    `${SQL_BARANG_MENIPIS}
+      ORDER BY t.stok_pcs ASC, t.nama_barang ASC
       LIMIT ?`,
     [BARIS_TERATAS]
   );
@@ -161,11 +182,11 @@ const ambilStok = async () => {
       kode_barang: r.kode_barang,
       nama_barang: r.nama_barang,
       stok_pcs: angka(r.stok_pcs),
-      stok_min: angka(r.stok_min),
+      stok_min: r.satuan?.toUpperCase() === "PCS" ? MIN_STOK_PCS : MIN_STOK_LAIN,
+      satuan: r.satuan,
     })),
   };
 };
-
 /* ------------------------------- Controller ------------------------------- */
 
 export const GET_PERLU_PERHATIAN = async (req, res) => {
