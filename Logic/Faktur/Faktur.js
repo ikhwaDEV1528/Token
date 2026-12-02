@@ -636,6 +636,25 @@ export async function EDITITEMFAKTUR(req, res) {
                         hppBaru = bulat2(Number(hr[0].hpp_per_pcs) * satuanBaru.rasio);
                     }
                 }
+                // ===== TAMBAHAN: cadangan HPP dari master barang (barang tanpa riwayat pembelian) =====
+                if (hppBaru === null && !sama) {
+                    const [hd] = await conn.query(
+                        `SELECT harga_dasar,
+                                IFNULL(persentase_diskon_distributor, 0) AS diskon_dist,
+                                (SELECT MAX(rasio_ke_pcs) FROM barang_satuan WHERE kode_barang = barang.kode_barang) AS rasio_acuan
+                           FROM barang WHERE kode_barang = ?`,
+                        [kodeBarang]
+                    );
+                    if (hd.length > 0) {
+                        const hargaDasar = Number(hd[0].harga_dasar) || 0;
+                        const diskonDist = Math.min(100, Math.max(0, Number(hd[0].diskon_dist) || 0));
+                        const rasioAcuan = Number(hd[0].rasio_acuan) || 1;
+                        if (hargaDasar > 0) {
+                            hppBaru = bulat2(((hargaDasar * (1 - diskonDist / 100)) / rasioAcuan) * satuanBaru.rasio);
+                        }
+                    }
+                }
+                // ===== AKHIR TAMBAHAN =====
                 if (hppBaru === null) {
                     peringatan = 'HPP item tidak dapat dihitung ulang otomatis, nilai HPP lama dipertahankan. Periksa manual.';
                     console.warn(`[EDITITEMFAKTUR] HPP tidak dihitung ulang: faktur ${noFaktur}, id_detail ${idDetail}`);
@@ -827,7 +846,7 @@ export async function TAMBAHITEMFAKTUR(req, res) {
             }
 
             const [barangRows] = await conn.query(
-                `SELECT kode_barang, nama_barang, stok_pcs, harga_dasar
+                `SELECT kode_barang, nama_barang, stok_pcs, harga_dasar, persentase_diskon_distributor
                    FROM barang
                   WHERE kode_barang IN (?)
                   ORDER BY kode_barang
@@ -864,9 +883,11 @@ export async function TAMBAHITEMFAKTUR(req, res) {
                     throw tolak(409, `Stok '${barang.nama_barang}' tidak mencukupi (Tersedia: ${stok} pcs, Diminta: ${pcs} pcs)`);
                 }
 
+                const diskonDist = Math.min(100, Math.max(0, Number(barang.persentase_diskon_distributor) || 0));
                 const hppPerUnit = bulat2(
-                    ((Number(barang.harga_dasar) || 0) / (rasioAcuan.get(it.kode) || 1)) * rasio
+                    (((Number(barang.harga_dasar) || 0) * (1 - diskonDist / 100)) / (rasioAcuan.get(it.kode) || 1)) * rasio
                 );
+
                 const total = subtotal - it.diskon;
                 delta += total;
 
