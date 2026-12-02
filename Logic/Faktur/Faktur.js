@@ -625,19 +625,7 @@ export async function EDITITEMFAKTUR(req, res) {
                         hppBaru = bulat2((Number(oldItem.hpp_per_unit) / satuanLama.rasio) * satuanBaru.rasio);
                     }
                 } else {
-                    // barang beda: pakai HPP per pcs dari pembelian terakhir barang baru
-                    const [hr] = await conn.query(
-                        `SELECT hpp_per_pcs FROM stok_log
-                          WHERE kode_barang = ? AND jenis_transaksi = 'PEMBELIAN' AND hpp_per_pcs IS NOT NULL
-                          ORDER BY id_stok DESC LIMIT 1`,
-                        [kodeBarang]
-                    );
-                    if (hr.length > 0 && Number.isFinite(Number(hr[0].hpp_per_pcs))) {
-                        hppBaru = bulat2(Number(hr[0].hpp_per_pcs) * satuanBaru.rasio);
-                    }
-                }
-                // ===== TAMBAHAN: cadangan HPP dari master barang (barang tanpa riwayat pembelian) =====
-                if (hppBaru === null && !sama) {
+                    // barang beda: PRIORITAS master barang (sama seperti penjualan biasa)
                     const [hd] = await conn.query(
                         `SELECT harga_dasar,
                                 IFNULL(persentase_diskon_distributor, 0) AS diskon_dist,
@@ -653,8 +641,21 @@ export async function EDITITEMFAKTUR(req, res) {
                             hppBaru = bulat2(((hargaDasar * (1 - diskonDist / 100)) / rasioAcuan) * satuanBaru.rasio);
                         }
                     }
+
+                    // cadangan: pembelian terakhir (kalau master belum punya harga_dasar)
+                    if (hppBaru === null) {
+                        const [hr] = await conn.query(
+                            `SELECT hpp_per_pcs FROM stok_log
+                              WHERE kode_barang = ? AND jenis_transaksi = 'PEMBELIAN' AND hpp_per_pcs IS NOT NULL
+                              ORDER BY id_stok DESC LIMIT 1`,
+                            [kodeBarang]
+                        );
+                        if (hr.length > 0 && Number.isFinite(Number(hr[0].hpp_per_pcs))) {
+                            hppBaru = bulat2(Number(hr[0].hpp_per_pcs) * satuanBaru.rasio);
+                        }
+                    }
                 }
-                // ===== AKHIR TAMBAHAN =====
+            
                 if (hppBaru === null) {
                     peringatan = 'HPP item tidak dapat dihitung ulang otomatis, nilai HPP lama dipertahankan. Periksa manual.';
                     console.warn(`[EDITITEMFAKTUR] HPP tidak dihitung ulang: faktur ${noFaktur}, id_detail ${idDetail}`);
