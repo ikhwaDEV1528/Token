@@ -222,8 +222,9 @@ process.on('unhandledRejection', (reason) => {
 const allowedOrigins = [
   'https://fetoken.vercel.app',
   'http://localhost:3000',
-  'https://familybrs.vercel.app',
-];
+  'https://familybrs.vercel.app', 
+  'https://www.cvputrabakhtipratama.my.id'
+]; 
 
 // ⚠️ PERHATIAN: endsWith('.netlify.app') mengizinkan SEMUA situs netlify milik siapa pun.
 // Ganti dengan subdomain spesifik kamu, mis: origin === 'https://namatoko.netlify.app'
