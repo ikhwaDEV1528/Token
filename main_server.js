@@ -328,10 +328,10 @@ app.use('/AUTH', authLimiter);
 // ───────────────────────────────────────────────
 // Catatan: parser JSON pertama (10kb) yang aktif lebih dulu; yang 50mb di bawah
 // praktis tidak terpakai untuk JSON. Dibiarkan agar perilaku server tidak berubah.
-app.use(express.json({ limit: '10kb' }));
+app.use(express.json({ limit: '50mb' }));
 app.use(cookieParser());
 app.use(xss());
-app.use(express.json({ limit: '50mb' }));
+// app.use(express.json({ limit: '50mb' }));
 // 🔒 GUARD BARU: 50mb -> 1mb untuk form urlencoded (jarang butuh besar)
 app.use(express.urlencoded({ limit: '1mb', extended: true }));
 
